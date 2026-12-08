@@ -482,12 +482,14 @@ contains
       real(r8), optional, intent(out) :: amf_ratios(size(keys))
       integer :: obs_kind_ind
       logical :: use_amf_pair
-      integer :: num_obs, i
+      integer :: num_obs, i, value_index
       ! A.D'A
       real(r8), DIMENSION(1) :: obs_value
       real(r8)               :: amf_ratio
       integer :: key_value
       num_obs = size(keys)
+      value_index = 1
+      if (present(obs_val_index)) value_index = obs_val_index
       if (present(amf_ratios)) amf_ratios = 1.0_r8
 
 ! NEED to initialize istatus to okay value
@@ -526,20 +528,17 @@ contains
 
          else ! do forward operator for this kind
             use_amf_pair = supports_amf_adjustment(obs_kind_ind)
-            if (use_amf_pair .and. present(obs_val_index)) then
-               call get_obs_values(obs, obs_value, obs_val_index)
-            else
-               call get_obs_values(obs, obs_value)
-            endif
+            ! obs_value has one element even when seq also carries diagnostic copies.
+            call get_obs_values(obs, obs_value, value_index)
             call get_expected_obs_from_def_distrib_state(state_ens_handle, num_ens, copy_indices, keys(i), &
                obs_def, obs_kind_ind, state_time, isprior, &
                assimilate_this_ob, evaluate_this_ob, obs_value, amf_ratio, expected_obs, istatus)
             if (use_amf_pair) then
                if (present(amf_ratios)) amf_ratios(i) = amf_ratio
             else
-               ! Keep the existing observation-value behavior for the other operators.
+               ! Write back only the measurement copy, not the diagnostic copies.
                key_value = get_obs_key(obs)
-               call replace_obs_values(seq, key_value, obs_value, 1)
+               call replace_obs_values(seq, key_value, obs_value, value_index)
             endif
          endif
       end do
