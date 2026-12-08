@@ -4,6 +4,8 @@
 
 module filter_mod
 
+use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
+
 !------------------------------------------------------------------------------
 use types_mod,             only : r8, i8, missing_r8, metadatalength, MAX_NUM_DOMS, MAX_FILES
 
@@ -11,7 +13,7 @@ use options_mod,           only : get_missing_ok_status, set_missing_ok_status
 
 use obs_sequence_mod,      only : read_obs_seq, obs_type, obs_sequence_type,                  &
                                   get_obs_from_key, set_copy_meta_data, get_copy_meta_data,   &
-                                  get_obs_def, get_time_range_keys, set_obs_values, set_obs,  &
+                                  get_obs_def, get_time_range_keys, set_obs_values, set_obs, set_obs_def,  &
                                   write_obs_seq, get_num_obs, get_obs_values, init_obs,       &
                                   assignment(=), get_num_copies, get_qc, get_num_qc, set_qc,  &
                                   static_init_obs_sequence, destroy_obs, read_obs_seq_header, &
@@ -21,9 +23,10 @@ use obs_sequence_mod,      only : read_obs_seq, obs_type, obs_sequence_type,    
                                   destroy_obs_sequence, get_qc_meta_data, add_qc
                                  
 use obs_def_mod,           only : obs_def_type, get_obs_def_error_variance, get_obs_def_time, &
-                                  get_obs_def_type_of_obs
+                                  get_obs_def_type_of_obs, set_obs_def_error_variance
 
 use obs_def_utilities_mod, only : set_debug_fwd_op
+use obs_kind_mod,          only : get_index_for_type_of_obs
 
 use time_manager_mod,      only : time_type, get_time, set_time, operator(/=), operator(>),   &
                                   operator(-), print_time
@@ -1041,6 +1044,9 @@ AdvanceTime : do
       endif  ! sd >= 0 or sd from restart file
    endif  ! if doing state space posterior inflate
 
+   ! Write the prior effective pair only after the filter no longer needs the input sequence.
+   call write_no2_amf_pairs(obs_fwd_op_ens_handle, seq, keys, obs_val_index, OBS_VAL_COPY, OBS_ERR_VAR_COPY)
+
    ! Write out analysis diagnostic files if requested.  This contains the 
    ! posterior inflated ensemble and updated {prior,posterior} inflation values
    if (get_stage_to_write('analysis')) then
@@ -1783,6 +1789,58 @@ deallocate(obs_temp)
 end subroutine obs_space_sync_QCs
 
 !-------------------------------------------------------------------------
+
+!-------------------------------------------------------------------------
+!> Store each valid effective NO2 pair in the output observation sequence.
+!> The caller has completed assimilation, posterior diagnostics and inflation.
+subroutine write_no2_amf_pairs(handle, seq, keys, obs_val_index, OBS_VAL_COPY, OBS_ERR_VAR_COPY)
+
+type(ensemble_type),     intent(inout) :: handle
+type(obs_sequence_type), intent(inout) :: seq
+integer,                 intent(in)    :: keys(:), obs_val_index, OBS_VAL_COPY, OBS_ERR_VAR_COPY
+
+type(obs_type)     :: obs
+type(obs_def_type) :: obs_def
+logical            :: is_no2(size(keys))
+integer            :: no2_type, j, io_task, n
+real(r8), allocatable :: values(:), variances(:)
+real(r8)           :: original(1)
+
+no2_type = get_index_for_type_of_obs('SAT_NO2_TROPOMI')
+if (no2_type <= 0) return
+
+do j = 1, size(keys)
+   call get_obs_from_key(seq, keys(j), obs)
+   call get_obs_def(obs, obs_def)
+   is_no2(j) = get_obs_def_type_of_obs(obs_def) == no2_type
+enddo
+if (.not. any(is_no2)) return
+
+io_task = map_pe_to_task(handle, 0)
+n = 1
+if (my_task_id() == io_task) n = size(keys)
+allocate(values(n), variances(n))
+! Posterior diagnostics or QC sync converted the observation copies to vars.
+! Neither adaptive posterior inflation nor the state output changes these two copies.
+call get_copy(io_task, handle, OBS_VAL_COPY, values)
+call get_copy(io_task, handle, OBS_ERR_VAR_COPY, variances)
+if (my_task_id() /= io_task) return
+
+do j = 1, size(keys)
+   if (.not. is_no2(j)) cycle
+   if (.not. ieee_is_finite(values(j)) .or. .not. ieee_is_finite(variances(j))) cycle
+   if (values(j) == missing_r8 .or. variances(j) < 0.0_r8) cycle
+   call get_obs_from_key(seq, keys(j), obs)
+   call get_obs_values(obs, original, obs_val_index)
+   call get_obs_def(obs, obs_def)
+   if (values(j) == original(1) .and. variances(j) == get_obs_def_error_variance(obs_def)) cycle
+   call set_obs_values(obs, values(j:j), obs_val_index)
+   call set_obs_def_error_variance(obs_def, variances(j))
+   call set_obs_def(obs, obs_def)
+   call set_obs(seq, obs, keys(j))
+enddo
+
+end subroutine write_no2_amf_pairs
 
 subroutine filter_sync_keys_time(ens_handle, key_bounds, num_obs_in_set, time1, time2)
 
