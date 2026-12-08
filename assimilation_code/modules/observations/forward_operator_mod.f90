@@ -11,13 +11,14 @@
 module forward_operator_mod
 
 
+   use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
    use types_mod,             only : r8, i8, missing_r8
 
    use time_manager_mod,      only : time_type
 
    use utilities_mod,         only : error_handler, E_ERR
 
-   use mpi_utilities_mod,     only : my_task_id
+   use mpi_utilities_mod,     only : my_task_id, send_sum_to, broadcast_send, broadcast_recv
 
    use obs_sequence_mod,      only : init_obs, destroy_obs, obs_sequence_type, &
       obs_type, get_obs_values, get_qc,         &
@@ -25,7 +26,7 @@ module forward_operator_mod
 
    use obs_def_mod,           only : obs_def_type, get_obs_def_error_variance, &
       get_expected_obs_from_def_distrib_state,  &
-      get_obs_def_type_of_obs, set_obs_def_error_variance
+      get_obs_def_type_of_obs, supports_amf_adjustment
 
    use obs_kind_mod,          only : assimilate_this_type_of_obs, evaluate_this_type_of_obs
 
@@ -43,7 +44,7 @@ module forward_operator_mod
    use quality_control_mod,   only : check_outlier_threshold, get_dart_qc, &
       input_qc_ok, good_dart_qc, DARTQC_BAD_INCOMING_QC, &
       DARTQC_ASSIM_GOOD_FOP, DARTQC_EVAL_GOOD_FOP, &
-      DARTQC_NOT_IN_NAMELIST
+      DARTQC_NOT_IN_NAMELIST, DARTQC_FAILED_FOP
 
 
 !------------------------------------------------------------------------------
@@ -91,7 +92,9 @@ contains
       logical,                 intent(in)    :: isprior  !! true for prior eval; false for posterior
       real(r8),                intent(inout) :: prior_qc_copy(:)  !! array instead of ensemble copy ??
 
-      real(r8) :: input_qc(1), obs_value(1), obs_err_var
+      real(r8) :: input_qc(1), obs_value(1), obs_err_var, local_amf_ratio(1), ratio
+      real(r8), allocatable :: local_inverse_amf(:), global_inverse_amf(:)
+      logical :: use_amf_pair
 
       real(r8), allocatable :: expected_obs(:) !Also regular obs now?
 
@@ -140,6 +143,12 @@ contains
             ! Get the information on this observation by placing it in temporary
             call get_obs_from_key(seq, keys(j), observation)
             call get_obs_def(observation, obs_def)
+            use_amf_pair = supports_amf_adjustment(get_obs_def_type_of_obs(obs_def))
+            ! Every rank visits the same keys, even those with no local ensemble members.
+            if (use_amf_pair .and. isprior .and. .not. allocated(local_inverse_amf)) then
+               allocate(local_inverse_amf(size(keys)), source=0.0_r8)
+               allocate(global_inverse_amf(size(keys)), source=0.0_r8)
+            endif
             ! Check to see if this observation fails input qc test
             call get_qc(observation, input_qc, input_qc_index)
 
@@ -151,6 +160,8 @@ contains
             do k = 1, obs_fwd_op_ens_handle%my_num_copies
                ! See if this is the copy for error variance or observed value
                global_ens_index = obs_fwd_op_ens_handle%my_copies(k)
+               if (use_amf_pair .and. .not. isprior .and. &
+                  (global_ens_index == OBS_ERR_VAR_COPY .or. global_ens_index == OBS_VAL_COPY)) cycle
                if(global_ens_index == OBS_ERR_VAR_COPY) then
                   ! This copy is the instrument observation error variance; read and
                   ! store
@@ -174,6 +185,8 @@ contains
 
                do k=1, obs_fwd_op_ens_handle%my_num_copies
                   global_ens_index = obs_fwd_op_ens_handle%my_copies(k)
+                  if (use_amf_pair .and. .not. isprior .and. &
+                     (global_ens_index == OBS_ERR_VAR_COPY .or. global_ens_index == OBS_VAL_COPY)) cycle
                   ! Update prior/post obs values, mean, etc - but leave the key copy
                   ! and the QC copy alone.
                   if ((global_ens_index /= OBS_KEY_COPY) .and. &
@@ -197,8 +210,17 @@ contains
             if(qc_ens_handle%my_num_copies > 0) then
                call get_expected_obs_distrib_state(seq, thiskey, &
                   dummy_time, isprior, istatus, &
-                  assimilate_this_ob, evaluate_this_ob, ens_handle, num_copies_to_calc, my_copy_indices, expected_obs)
+                  assimilate_this_ob, evaluate_this_ob, ens_handle, num_copies_to_calc, my_copy_indices, &
+                  expected_obs, obs_val_index, local_amf_ratio)
                obs_fwd_op_ens_handle%vars(j, 1:num_copies_to_calc) = expected_obs
+               if (use_amf_pair .and. isprior .and. all(istatus == 0)) then
+                  ! 1/r_local is the local mean of AMF_model/AMF_sat.
+                  ! Weight by member count so uneven MPI partitions give the full-ensemble mean.
+                  if (ieee_is_finite(local_amf_ratio(1))) then
+                     if (local_amf_ratio(1) > tiny(1.0_r8)) &
+                        local_inverse_amf(j) = real(num_copies_to_calc, r8) / local_amf_ratio(1)
+                  endif
+               endif
             else ! need to know whether it was assimilate or evaluate this ob.
 
                ! TJH istatus is not set in here, yet it is in the other half of the if statement.
@@ -246,6 +268,7 @@ contains
 
             call get_obs_from_key(seq, keys(global_obs_num), observation)
             call get_obs_def(observation, obs_def)
+            use_amf_pair = supports_amf_adjustment(get_obs_def_type_of_obs(obs_def))
 
             ! Get the information on this observation by placing it in temporary
             ! storage. Check to see if this observation fails input qc test
@@ -259,6 +282,10 @@ contains
                if(.not. input_qc_ok(input_qc(1), global_qc_value)) then
                   obs_fwd_op_ens_handle%copies(OBS_GLOBAL_QC_COPY, j) = global_qc_value
                   obs_fwd_op_ens_handle%copies(1:ens_size,j) = missing_r8
+                  if (use_amf_pair) then
+                     obs_fwd_op_ens_handle%copies(OBS_VAL_COPY, j) = missing_r8
+                     obs_fwd_op_ens_handle%copies(OBS_ERR_VAR_COPY, j) = missing_r8
+                  endif
                   ! No need to do anything else for bad incoming qc
                   cycle MY_OBSERVATIONS
                endif
@@ -276,7 +303,8 @@ contains
 
             call get_expected_obs_distrib_state(seq, thiskey, &
                dummy_time, isprior, istatus, &
-               assimilate_this_ob, evaluate_this_ob, ens_handle, num_copies_to_calc, my_copy_indices, expected_obs)
+               assimilate_this_ob, evaluate_this_ob, ens_handle, num_copies_to_calc, my_copy_indices, &
+               expected_obs, obs_val_index, local_amf_ratio)
 
             obs_fwd_op_ens_handle%copies(1:num_copies_to_calc, j) = expected_obs
 
@@ -286,10 +314,14 @@ contains
             call get_dart_qc(istatus, num_copies_to_calc, assimilate_this_ob, evaluate_this_ob, &
                isprior, global_qc_value)
 
-            ! update the dart qc, error variance and for observed value
+            ! Preserve the prior AMF-adjusted pair when recomputing posterior diagnostics.
+            if (use_amf_pair .and. isprior) call scale_obs_value_and_variance(local_amf_ratio(1), &
+               obs_value(1), obs_err_var, global_qc_value)
             obs_fwd_op_ens_handle%copies(OBS_GLOBAL_QC_COPY, j) = global_qc_value
-            obs_fwd_op_ens_handle%copies(OBS_ERR_VAR_COPY  , j) = obs_err_var
-            obs_fwd_op_ens_handle%copies(OBS_VAL_COPY      , j) = obs_value(1)
+            if (isprior .or. .not. use_amf_pair) then
+               obs_fwd_op_ens_handle%copies(OBS_ERR_VAR_COPY, j) = obs_err_var
+               obs_fwd_op_ens_handle%copies(OBS_VAL_COPY, j) = obs_value(1)
+            endif
 
             qc_ens_handle%copies(:, j) = istatus
 
@@ -302,6 +334,16 @@ contains
 
 ! End access to the state
       call free_state_window(ens_handle, obs_fwd_op_ens_handle, qc_ens_handle)
+
+      if (allocated(local_inverse_amf)) then
+         call send_sum_to(local_inverse_amf, 0, global_inverse_amf)
+         if (my_task_id() == 0) then
+            call broadcast_send(0, global_inverse_amf)
+         else
+            call broadcast_recv(0, global_inverse_amf)
+         endif
+         deallocate(local_inverse_amf)
+      endif
 
 
 ! QC Section:
@@ -328,11 +370,27 @@ contains
             ! update the status
             call get_dart_qc(var_istatus, qc_ens_handle%num_copies, assimilate_this_ob, evaluate_this_ob, &
                isprior, global_qc_value)
+
+            if (allocated(global_inverse_amf) .and. good_dart_qc(global_qc_value)) then
+               global_obs_num = obs_fwd_op_ens_handle%my_vars(j)
+               call get_obs_from_key(seq, keys(global_obs_num), observation)
+               call get_obs_def(observation, obs_def)
+               if (supports_amf_adjustment(get_obs_def_type_of_obs(obs_def))) then
+                  ratio = 0.0_r8
+                  if (ieee_is_finite(global_inverse_amf(global_obs_num))) then
+                     if (global_inverse_amf(global_obs_num) > tiny(1.0_r8)) &
+                        ratio = real(ens_size, r8) / global_inverse_amf(global_obs_num)
+                  endif
+                  call scale_obs_value_and_variance(ratio, obs_fwd_op_ens_handle%copies(OBS_VAL_COPY, j), &
+                     obs_fwd_op_ens_handle%copies(OBS_ERR_VAR_COPY, j), global_qc_value)
+               endif
+            endif
             obs_fwd_op_ens_handle%copies(OBS_GLOBAL_QC_COPY, j) = global_qc_value
 
          enddo MY_OBS
 
          deallocate(var_istatus)
+         if (allocated(global_inverse_amf)) deallocate(global_inverse_amf)
 
       endif
 
@@ -371,6 +429,28 @@ contains
 
    end subroutine get_obs_ens_distrib_state
 
+   ! Scale the retrieval and its error variance in the same units; never modify seq here.
+   subroutine scale_obs_value_and_variance(ratio, obs_value, obs_err_var, dart_qc)
+      real(r8), intent(in) :: ratio
+      real(r8), intent(inout) :: obs_value, obs_err_var
+      integer, intent(inout) :: dart_qc
+      real(r8) :: adjusted_value, adjusted_variance
+
+      if (.not. good_dart_qc(dart_qc)) return
+      if (ieee_is_finite(ratio) .and. ieee_is_finite(obs_value) .and. ieee_is_finite(obs_err_var)) then
+         if (ratio > 0.0_r8 .and. obs_err_var >= 0.0_r8) then
+            adjusted_value = obs_value * ratio
+            adjusted_variance = obs_err_var * ratio**2
+            if (ieee_is_finite(adjusted_value) .and. ieee_is_finite(adjusted_variance)) then
+               obs_value = adjusted_value
+               obs_err_var = adjusted_variance
+               return
+            endif
+         endif
+      endif
+      dart_qc = DARTQC_FAILED_FOP
+   end subroutine scale_obs_value_and_variance
+
 !------------------------------------------------------------------------------
 !> Subroutine get_expected_obs_distrib_state
 !>
@@ -379,7 +459,8 @@ contains
 !>
 !------------------------------------------------------------------------------
    subroutine get_expected_obs_distrib_state(seq, keys, state_time, isprior, &
-      istatus, assimilate_this_ob, evaluate_this_ob, state_ens_handle, num_ens, copy_indices, expected_obs)
+      istatus, assimilate_this_ob, evaluate_this_ob, state_ens_handle, num_ens, copy_indices, expected_obs, &
+      obs_val_index, amf_ratios)
 
       type(obs_sequence_type), intent(inout)    :: seq  !! the observation sequence
       integer,                 intent(in)    :: keys(:)  !! list of obs numbers
@@ -397,13 +478,19 @@ contains
       type(obs_def_type) :: obs_def
       character(len=32)  :: state_size_string, obs_key_string, identity_obs_string
 
+      integer, optional, intent(in) :: obs_val_index
+      real(r8), optional, intent(out) :: amf_ratios(size(keys))
       integer :: obs_kind_ind
-      integer :: num_obs, i
+      logical :: use_amf_pair
+      integer :: num_obs, i, value_index
       ! A.D'A
       real(r8), DIMENSION(1) :: obs_value
-      real(r8)               :: updated_error_variance, amf_ratio, obs_err_var
+      real(r8)               :: amf_ratio
       integer :: key_value
       num_obs = size(keys)
+      value_index = 1
+      if (present(obs_val_index)) value_index = obs_val_index
+      if (present(amf_ratios)) amf_ratios = 1.0_r8
 
 ! NEED to initialize istatus to okay value
       istatus = 0
@@ -440,18 +527,19 @@ contains
             assimilate_this_ob = .true.; evaluate_this_ob = .false.
 
          else ! do forward operator for this kind
-            ! A.D'A
-            call get_obs_values(obs, obs_value)
-            key_value = get_obs_key(obs)
+            use_amf_pair = supports_amf_adjustment(obs_kind_ind)
+            ! obs_value has one element even when seq also carries diagnostic copies.
+            call get_obs_values(obs, obs_value, value_index)
             call get_expected_obs_from_def_distrib_state(state_ens_handle, num_ens, copy_indices, keys(i), &
                obs_def, obs_kind_ind, state_time, isprior, &
                assimilate_this_ob, evaluate_this_ob, obs_value, amf_ratio, expected_obs, istatus)
-            !if (.not. isprior) then
-            call replace_obs_values(seq, key_value, obs_value, 1)
-            obs_err_var = get_obs_def_error_variance(obs_def)
-            updated_error_variance = obs_err_var * amf_ratio**2
-            call set_obs_def_error_variance(obs_def, updated_error_variance)
-            !endif
+            if (use_amf_pair) then
+               if (present(amf_ratios)) amf_ratios(i) = amf_ratio
+            else
+               ! Write back only the measurement copy, not the diagnostic copies.
+               key_value = get_obs_key(obs)
+               call replace_obs_values(seq, key_value, obs_value, value_index)
+            endif
          endif
       end do
 

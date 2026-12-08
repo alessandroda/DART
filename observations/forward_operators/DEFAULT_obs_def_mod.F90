@@ -60,6 +60,7 @@ module obs_def_mod
    use          obs_kind_mod, only : assimilate_this_type_of_obs, &
       evaluate_this_type_of_obs, &
       get_name_for_type_of_obs, &
+      get_index_for_type_of_obs, &
       map_type_of_obs_table, &
       get_type_of_obs_from_menu, &
       use_ext_prior_this_type_of_obs
@@ -116,6 +117,7 @@ module obs_def_mod
    public :: init_obs_def,                             &
       get_obs_def_location,                     &
       get_obs_def_type_of_obs,                  &
+      supports_amf_adjustment,                  &
       get_obs_def_time,                         &
       get_obs_def_error_variance,               &
       get_obs_def_key,                          &
@@ -366,6 +368,36 @@ contains
 
    end function get_obs_def_type_of_obs
 
+!------------------------------------------------------------------------------
+!> Which observation operators provide AMF ratios for the filter? With no type
+!> argument, report whether any of them are present in this DART build.
+logical function supports_amf_adjustment(obs_type)
+
+integer, optional, intent(in) :: obs_type
+
+! An operator listed here returns AMF_sat / mean(AMF_model) for the subset of
+! ensemble members it evaluates, or 1 when the adjustment is disabled.
+character(len=obstypelength), parameter :: amf_obs_types(*) = &
+   [character(len=obstypelength) :: 'SAT_NO2_TROPOMI']
+integer, save :: amf_obs_type_indices(size(amf_obs_types))
+logical, save :: initialized = .false.
+integer :: i
+
+if (.not. initialized) then
+   do i = 1, size(amf_obs_types)
+      amf_obs_type_indices(i) = get_index_for_type_of_obs(amf_obs_types(i))
+   enddo
+   initialized = .true.
+endif
+
+if (present(obs_type)) then
+   supports_amf_adjustment = obs_type > 0 .and. any(amf_obs_type_indices == obs_type)
+else
+   supports_amf_adjustment = any(amf_obs_type_indices > 0)
+endif
+
+end function supports_amf_adjustment
+
 !----------------------------------------------------------------------------
 
    function get_obs_def_time(obs_def)
@@ -514,7 +546,7 @@ contains
       type(time_type),     intent(in)  :: state_time
       logical,             intent(in)  :: isprior
 ! A.D'A
-      real(r8),DIMENSION(:), intent(out):: obs_value
+      real(r8),dimension(:), intent(inout) :: obs_value
       real(r8), intent(out):: amf_ratio
       integer,             intent(out) :: istatus(ens_size)
       logical,             intent(out) :: assimilate_this_ob, evaluate_this_ob
@@ -529,6 +561,9 @@ contains
       integer             :: copy
 
       character(len=512) :: string1, string2, string3
+
+! Operators that do not adjust the retrieval leave the original observation unchanged.
+      amf_ratio = 1.0_r8
 
 ! Load up the assimilate and evaluate status for this observation kind
       assimilate_this_ob = assimilate_this_type_of_obs(obs_kind_ind)
