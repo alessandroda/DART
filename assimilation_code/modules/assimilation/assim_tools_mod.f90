@@ -310,7 +310,7 @@ subroutine filter_assim(ens_handle, obs_ens_handle, obs_seq, keys,           &
    ens_size, num_groups, obs_val_index, inflate, ENS_MEAN_COPY, ENS_SD_COPY, &
    ENS_INF_COPY, ENS_INF_SD_COPY, OBS_KEY_COPY, OBS_GLOBAL_QC_COPY,          &
    OBS_PRIOR_MEAN_START, OBS_PRIOR_MEAN_END, OBS_PRIOR_VAR_START,            &
-   OBS_PRIOR_VAR_END, inflate_only)
+   OBS_PRIOR_VAR_END, inflate_only, OBS_VAL_COPY, OBS_ERR_VAR_COPY)
 
 type(ensemble_type),         intent(inout) :: ens_handle, obs_ens_handle
 type(obs_sequence_type),     intent(in)    :: obs_seq
@@ -327,6 +327,7 @@ integer,                     intent(in)    :: OBS_KEY_COPY, OBS_GLOBAL_QC_COPY
 integer,                     intent(in)    :: OBS_PRIOR_MEAN_START, OBS_PRIOR_MEAN_END
 integer,                     intent(in)    :: OBS_PRIOR_VAR_START, OBS_PRIOR_VAR_END
 logical,                     intent(in)    :: inflate_only
+integer, optional,           intent(in)    :: OBS_VAL_COPY, OBS_ERR_VAR_COPY
 
 ! changed the ensemble sized things here to allocatable
 
@@ -335,6 +336,9 @@ real(r8) :: obs_post(ens_size), probit_obs_prior(ens_size), probit_obs_post(ens_
 real(r8) :: final_factor
 real(r8) :: net_a(num_groups), correl(num_groups)
 real(r8) :: obs(1), obs_err_var, my_inflate, my_inflate_sd
+real(r8) :: effective_obs(2)
+logical :: use_no2_pair
+integer :: no2_type
 real(r8) :: obs_qc, cutoff_rev, cutoff_orig
 real(r8) :: orig_obs_prior_mean(num_groups), orig_obs_prior_var(num_groups)
 real(r8) :: obs_prior_mean(num_groups), obs_prior_var(num_groups)
@@ -581,6 +585,8 @@ endif
 
 allow_missing_in_state = get_missing_ok_status()
 
+no2_type = get_index_for_type_of_obs('SAT_NO2_TROPOMI')
+
 ! Loop through all the (global) observations sequentially
 SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
    ! Some compilers do not like mod by 0, so test first.
@@ -605,6 +611,8 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
    base_obs_loc = get_obs_def_location(obs_def)
    obs_err_var = get_obs_def_error_variance(obs_def)
    base_obs_type = get_obs_def_type_of_obs(obs_def)
+   use_no2_pair = no2_type > 0 .and. base_obs_type == no2_type .and. &
+                  present(OBS_VAL_COPY) .and. present(OBS_ERR_VAR_COPY)
    if (base_obs_type > 0) then
       base_obs_kind = get_quantity_for_type_of_obs(base_obs_type)
    else
@@ -631,9 +639,14 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
       endif
 
       obs_qc = obs_ens_handle%copies(OBS_GLOBAL_QC_COPY, owners_index)
+      if (use_no2_pair) effective_obs = [obs(1), obs_err_var]
 
       ! Only value of 0 for DART QC field should be assimilated
       IF_QC_IS_OKAY: if(nint(obs_qc) ==0) then
+         if (use_no2_pair) then
+            effective_obs(1) = obs_ens_handle%copies(OBS_VAL_COPY, owners_index)
+            effective_obs(2) = obs_ens_handle%copies(OBS_ERR_VAR_COPY, owners_index)
+         endif
          ! Note that these are before DA starts, so can be different from current obs_prior
          orig_obs_prior_mean = obs_ens_handle%copies(OBS_PRIOR_MEAN_START: &
             OBS_PRIOR_MEAN_END, owners_index)
@@ -655,18 +668,32 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
       ! vertvalue_obs_in_localization_coord and whichvert_real only used for vertical
       ! coordinate transformation
       whichvert_real = real(whichvert_obs_in_localization_coord, r8)
-      call broadcast_send(map_pe_to_task(ens_handle, owner), obs_prior,    &
-         orig_obs_prior_mean, orig_obs_prior_var,                          &
-         scalar1=obs_qc, scalar2=vertvalue_obs_in_localization_coord,      &
-         scalar3=whichvert_real, scalar4=my_inflate, scalar5=my_inflate_sd)
+      if (use_no2_pair) then
+         call broadcast_send(map_pe_to_task(ens_handle, owner), obs_prior,    &
+            orig_obs_prior_mean, orig_obs_prior_var, array4=effective_obs,  &
+            scalar1=obs_qc, scalar2=vertvalue_obs_in_localization_coord,     &
+            scalar3=whichvert_real, scalar4=my_inflate, scalar5=my_inflate_sd)
+      else
+         call broadcast_send(map_pe_to_task(ens_handle, owner), obs_prior,    &
+            orig_obs_prior_mean, orig_obs_prior_var,                         &
+            scalar1=obs_qc, scalar2=vertvalue_obs_in_localization_coord,      &
+            scalar3=whichvert_real, scalar4=my_inflate, scalar5=my_inflate_sd)
+      endif
 
    ! Next block is done by processes that do NOT own this observation
    !-----------------------------------------------------------------------
    else
-      call broadcast_recv(map_pe_to_task(ens_handle, owner), obs_prior,    &
-         orig_obs_prior_mean, orig_obs_prior_var,                          & 
-         scalar1=obs_qc, scalar2=vertvalue_obs_in_localization_coord,      &
-         scalar3=whichvert_real, scalar4=my_inflate, scalar5=my_inflate_sd)
+      if (use_no2_pair) then
+         call broadcast_recv(map_pe_to_task(ens_handle, owner), obs_prior,    &
+            orig_obs_prior_mean, orig_obs_prior_var, array4=effective_obs,  &
+            scalar1=obs_qc, scalar2=vertvalue_obs_in_localization_coord,     &
+            scalar3=whichvert_real, scalar4=my_inflate, scalar5=my_inflate_sd)
+      else
+         call broadcast_recv(map_pe_to_task(ens_handle, owner), obs_prior,    &
+            orig_obs_prior_mean, orig_obs_prior_var,                         &
+            scalar1=obs_qc, scalar2=vertvalue_obs_in_localization_coord,      &
+            scalar3=whichvert_real, scalar4=my_inflate, scalar5=my_inflate_sd)
+      endif
       whichvert_obs_in_localization_coord = nint(whichvert_real)
 
    endif
@@ -674,6 +701,11 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
 
    ! Everybody is doing this section, cycle if qc is bad
    if(nint(obs_qc) /= 0) cycle SEQUENTIAL_OBS
+
+   if (use_no2_pair) then
+      obs(1) = effective_obs(1)
+      obs_err_var = effective_obs(2)
+   endif
 
    !> all tasks must set the converted vertical values into the 'base' version of this loc
    !> because that's what we pass into the get_close_xxx() routines below.

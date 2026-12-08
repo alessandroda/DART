@@ -514,7 +514,7 @@ contains
       type(time_type),     intent(in)  :: state_time
       logical,             intent(in)  :: isprior
 ! A.D'A
-      real(r8),DIMENSION(:), intent(out):: obs_value
+      real(r8),dimension(:), intent(inout) :: obs_value
       real(r8), intent(out):: amf_ratio
       integer,             intent(out) :: istatus(ens_size)
       logical,             intent(out) :: assimilate_this_ob, evaluate_this_ob
@@ -529,6 +529,9 @@ contains
       integer             :: copy
 
       character(len=512) :: string1, string2, string3
+
+! Operators that do not adjust the retrieval leave the original observation unchanged.
+      amf_ratio = 1.0_r8
 
 ! Load up the assimilate and evaluate status for this observation kind
       assimilate_this_ob = assimilate_this_type_of_obs(obs_kind_ind)
