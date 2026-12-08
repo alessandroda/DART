@@ -65,6 +65,7 @@
 module obs_def_SAT_NO2_TROPOMI_mod
 
    use typeSizes
+   use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
    use        types_mod, only : r8, MISSING_R8, r4, MISSING_R4, metadatalength
    use    utilities_mod, only : register_module, error_handler, E_ERR, E_MSG, &
       nmlfileunit, do_nml_file, do_nml_term, ascii_file_format, &
@@ -211,11 +212,13 @@ contains
       real(r8)                         :: sp(ens_size)
       integer                          :: indexSP_kernel,indexSP_model
       integer                          :: iiv(tropomi_dim*max_model_levs),jjv(tropomi_dim*max_model_levs),nwv
-      real(r8)                         :: dxv(max_model_levs),dyv(max_model_levs),wwv(tropomi_dim*max_model_levs)
+      real(r8)                         :: dxv(max_model_levs),dyv(tropomi_dim),wwv(tropomi_dim*max_model_levs)
       ! !Vertical for LayerAverage
       ! logical                          :: return_now
       ! if ( .not. module_initialized ) call initialize_module
-      val = 0.0_r8
+      val = MISSING_R8
+      amf_ratio = 1.0_r8
+      istatus = 1
 !     Get location information
       mloc = get_location(location)
       if (mloc(2)>90.0_r8) then
@@ -237,14 +240,11 @@ contains
          enddo
       enddo
 
-      ! Initialize istatus
-      istatus = 0
       nz = 1
       !     FARM pressure field at pixel position
       model_p = 0.0_r8
       model_levels: do
          if(nz == n_model_p_levs) then
-            istatus = 0
             exit model_levels
          end if
          locS = set_location(mloc(1),mloc(2),model_vcoord(nz),vertical_coord_type)
@@ -257,16 +257,13 @@ contains
 !     FARM surface pressure field at pixel position
       sp = 0.0_r8
       call interpolate(state_handle, ens_size, locS, QTY_SURFACE_PRESSURE, sp(:), p_col_istatus)
-      if (any(p_col_istatus /= 0)) then
-         sp(:) = MISSING_R8
-      endif
+      if (any(p_col_istatus /= 0)) return
 
       model_conc = 0.0_r8
       nz = 1
       !     FARM species field at pixel position
       model_levels_conc: do
          if(nz == n_model_levs) then
-            istatus = 0
             num_levs = nz - 1
             exit model_levels_conc
          end if
@@ -274,10 +271,7 @@ contains
          call interpolate(state_handle, ens_size, locS, QTY_NO2, model_conc(:, nz), int_conc_status)
          ! call track_status(ens_size, int_conc_status, model_conc(:, nz), istatus, return_now)
          ! if(return_now) return
-         if (any(int_conc_status /= 0)) then
-            model_conc(:, nz) = MISSING_R8
-
-         endif
+         if (any(int_conc_status /= 0)) return
          nz = nz + 1
       enddo model_levels_conc
 
@@ -336,25 +330,29 @@ contains
          call ApplyKernel(tropomi_dim, tropomi_trop_kernel_local(imem, :), model_conc_2d_kl(imem, :), model_conc_vcd(imem))
       end do
       if (amf_correction) then
+         if (.not. all(ieee_is_finite(obs_sat))) return
+         if (any(obs_sat <= 0.0_r8)) return
+         if (.not. ieee_is_finite(tropomi_amf_local)) return
+         if (tropomi_amf_local <= 0.0_r8) return
 
          amf_model = 0.0_r8
          do imem = 1, ens_size
             call AirMassFactorModel(tropomi_amf_local, tropomi_dim, model_conc_vcd(imem), model_conc_2d_kl(imem, :), amf_model(imem))
          end do
 
+         if (.not. all(ieee_is_finite(amf_model))) return
+         if (any(amf_model <= 0.0_r8)) return
          amf_mean = sum(amf_model) / size(amf_model)
+         if (.not. ieee_is_finite(amf_mean)) return
+         if (amf_mean <= 0.0_r8) return
          amf_ratio = tropomi_amf_local / amf_mean
+         if (.not. ieee_is_finite(amf_ratio)) return
+         if (amf_ratio <= 0.0_r8) return
 
-         !amf_ratio = 1.0_r8
-         obs_sat = obs_sat * amf_ratio
-         if (ANY(obs_sat <= 0.0_r8)) then
-            return
-         endif
-         val = model_conc_vcd * tropomi_amf_local/amf_model
-         !val = model_conc_vcd
-         if (ANY(val <=0.0_r8)) then
-            return
-         endif
+         ! The filter scales the observation after assembling the full-ensemble ratio.
+         val = model_conc_vcd * tropomi_amf_local / amf_model
+         if (.not. all(ieee_is_finite(val))) return
+         if (any(val <= 0.0_r8)) return
       else
          val = model_conc_vcd
          amf_ratio = 1.0_r8
