@@ -211,7 +211,7 @@ contains
       real(r8)                         :: sp(ens_size)
       integer                          :: indexSP_kernel,indexSP_model
       integer                          :: iiv(tropomi_dim*max_model_levs),jjv(tropomi_dim*max_model_levs),nwv
-      real(r8)                         :: dxv(max_model_levs),dyv(max_model_levs),wwv(tropomi_dim*max_model_levs)
+      real(r8)                         :: dxv(max_model_levs),dyv(tropomi_dim),wwv(tropomi_dim*max_model_levs)
       ! !Vertical for LayerAverage
       ! logical                          :: return_now
       ! if ( .not. module_initialized ) call initialize_module
